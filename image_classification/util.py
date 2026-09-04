@@ -33,115 +33,6 @@ if gpus:
     # Memory growth must be set before GPUs have been initialized
     print(e)
 
-
-# ---------- LENIENT PARSER WITH NEGATION HANDLING ----------
-def postprocess_text_to_label_lenient(text: str, true_label: int = None, debug_log: list = None) -> Tuple[int, str]:
-    """Lenient parser with negation handling."""
-    raw_text = text
-    t = text.strip().lower()
-
-    # Priority 1: Exact format patterns
-    if re.search(r'b\s*:?\s*cancer', t):
-        if debug_log is not None:
-            debug_log.append({
-                "raw_output": raw_text, "normalized": t, "predicted": 1, "true_label": true_label,
-                "reason": "matched_pattern_b_cancer", "correct": true_label == 1 if true_label is not None else None
-            })
-        return 1, "matched_pattern_b_cancer"
-
-    if re.search(r'a\s*:?\s*noncancer', t):
-        if debug_log is not None:
-            debug_log.append({
-                "raw_output": raw_text, "normalized": t, "predicted": 0, "true_label": true_label,
-                "reason": "matched_pattern_a_noncancer", "correct": true_label == 0 if true_label is not None else None
-            })
-        return 0, "matched_pattern_a_noncancer"
-
-    # Priority 2: Negation patterns (BEFORE generic cancer matching)
-    negation_patterns = [
-        r'non-?cancerous',
-        r'no\s+(?:obvious\s+)?(?:signs?\s+of\s+)?cancer',
-        r'not\s+cancer',
-        r'no\s+(?:evidence|indication)\s+of\s+cancer',
-        r'does\s+not\s+(?:appear|seem)\s+(?:to\s+(?:be|have)\s+)?cancer',
-        r'doesn?\'?t\s+suggest\s+(?:malignancy|cancer)',
-        r'negative\s+for\s+cancer',
-        r'normal.*no.*cancer',
-        r'absence\s+of.*(?:masses|cancer)',
-        r'normal\s+finding',
-        r'benign',
-    ]
-
-    for pattern in negation_patterns:
-        if re.search(pattern, t):
-            if debug_log is not None:
-                debug_log.append({
-                    "raw_output": raw_text, "normalized": t, "predicted": 0, "true_label": true_label,
-                    "reason": f"negation: {pattern}", "correct": true_label == 0 if true_label is not None else None
-                })
-            return 0, f"negation: {pattern}"
-
-    # Priority 3: NonCancer substring
-    if "noncancer" in t:
-        if debug_log is not None:
-            debug_log.append({
-                "raw_output": raw_text, "normalized": t, "predicted": 0, "true_label": true_label,
-                "reason": "substring_noncancer", "correct": true_label == 0 if true_label is not None else None
-            })
-        return 0, "substring_noncancer"
-
-    # Priority 4: Positive cancer indicators
-    positive_patterns = [
-        r'(?:suspicious|possible|probable|likely)\s+(?:\w+\s+){0,3}cancer',
-        r'(?:suggests?|indicates?)\s+(?:\w+\s+){0,3}(?:malignancy|cancer)',
-        r'classification\s+is\s+(?:\*\*)?b\s*:?\s*cancer',
-        r'therefore.*b\s*:?\s*cancer',
-    ]
-
-    for pattern in positive_patterns:
-        if re.search(pattern, t):
-            if debug_log is not None:
-                debug_log.append({
-                    "raw_output": raw_text, "normalized": t, "predicted": 1, "true_label": true_label,
-                    "reason": f"positive: {pattern}", "correct": true_label == 1 if true_label is not None else None
-                })
-            return 1, f"positive: {pattern}"
-
-    # Priority 5: Generic cancer substring
-    if "cancer" in t:
-        if debug_log is not None:
-            debug_log.append({
-                "raw_output": raw_text, "normalized": t, "predicted": 1, "true_label": true_label,
-                "reason": "substring_cancer", "correct": true_label == 1 if true_label is not None else None
-            })
-        return 1, "substring_cancer"
-
-    # Priority 6: Letter patterns
-    if re.search(r'\bb\b', t):
-        if debug_log is not None:
-            debug_log.append({
-                "raw_output": raw_text, "normalized": t, "predicted": 1, "true_label": true_label,
-                "reason": "matched_letter_b", "correct": true_label == 1 if true_label is not None else None
-            })
-        return 1, "matched_letter_b"
-
-    if re.search(r'\ba\b', t):
-        if debug_log is not None:
-            debug_log.append({
-                "raw_output": raw_text, "normalized": t, "predicted": 0, "true_label": true_label,
-                "reason": "matched_letter_a", "correct": true_label == 0 if true_label is not None else None
-            })
-        return 0, "matched_letter_a"
-
-    # Failed to parse
-    if debug_log is not None:
-        debug_log.append({
-            "raw_output": raw_text, "normalized": t, "predicted": -1, "true_label": true_label,
-            "reason": "unparseable", "correct": None
-        })
-    return -1, "unparseable"
-
-
 class Util:
     def __init__(self):
         self.cancer = []
@@ -196,11 +87,12 @@ class Util:
 
             # Load headers
             ds = mapping[Path(ID).stem]
-            age_str = ds.PatientAge
-            if age_str and age_str != '':
-                age = float(age_str[:-1]) / 12.0
+            age_str = str(ds.PatientAge or "")
+            if age_str:
+                age_value = float(age_str[:-1])
+                age = age_value / 12.0 if age_str[-1].upper() == "M" else age_value
             else:
-                age = -1.0 
+                age = -1.0
             breastimplant = ds.get("BreastImplantPresent")
             if breastimplant == "None" :
                 breastimplant = "NO"
@@ -234,10 +126,18 @@ class Util:
         # Get same numbers of images for non-cancer cases
         test_nc = self.noncancer[:test_amount]
         test_nc_data = self._assign_data(test_nc)
+
+        if not test_nc_data:
+            raise ValueError("No non-cancer images are available for the test split.")
+        test_rng = random.Random(self.random_seed + 3)
+        if len(test_nc_data) < len(test_c_data):
+            test_nc_data += test_rng.choices(test_nc_data, k=len(test_c_data) - len(test_nc_data))
+        else:
+            test_nc_data = test_nc_data[:len(test_c_data)]
         
         # Merge cancer and non-cancer, shuffle
         test_all = test_c_data + test_nc_data
-        random.Random(self.random_seed).shuffle(test_all)
+        test_rng.shuffle(test_all)
 
         test_imgs, test_metadata, test_labels, test_header_num, test_header_str = self._np_setup(test_all)
         self.test_labels = test_labels
@@ -373,399 +273,738 @@ class Util:
             ]
         )
 
-    def _tf_batch_to_examples(self, tf_ds, use_meta=True):
-        """
-        Convert a batched tf.data.Dataset (image [+ headers], label) into a
-        flat list of {"image": PIL.Image, "headers": dict|None, "label": int}.
-        Shared by setupMedGemma() and trainMedGemmaLoRA() so you only ever
-        write this unpacking logic once.
-        """
-        from PIL import Image
-        examples = []
-        for batch in tf_ds:
-            inputs, labels = batch
-            img_batch = inputs[0]
- 
-            if use_meta:
-                age_batch = inputs[1]
-                implant_batch = inputs[2]
-                view_batch = inputs[3]
- 
-            for i in range(img_batch.shape[0]):
-                img_arr = img_batch[i].numpy()
-                img_arr = np.repeat(img_arr, 3, axis=-1).astype(np.uint8)
-                pil_img = Image.fromarray(img_arr)
- 
-                headers = None
-                if use_meta:
-                    age_val = age_batch[i].numpy().item()
-                    implant_val = implant_batch[i].numpy()
-                    view_val = view_batch[i].numpy()
-                    implant_val = implant_val.decode() if isinstance(implant_val, bytes) else implant_val
-                    view_val = view_val.decode() if isinstance(view_val, bytes) else view_val
-                    headers = {"age": age_val, "breast_implant": implant_val, "view": view_val}
- 
-                examples.append({
-                    "image": pil_img,
-                    "headers": headers,
-                    "label": int(labels[i].numpy()),
-                })
-        return examples
-
-    # ---------- MULTIPLE PROMPT STRATEGIES ----------
-    PROMPTS = {
-         "original": """Classify this mammogram.
-        A: NonCancer
-        B: Cancer""",
-
-            "constrained": """You are an expert radiologist analyzing a mammogram.
-
-        Classify this image as ONE of the following:
-        A: NonCancer
-        B: Cancer
-
-        Respond with ONLY the letter and label (e.g., "A: NonCancer" or "B: Cancer").
-        Do NOT add explanations or additional text.
-
-        Your classification:""",
-
-            "few_shot": """Classify this mammogram image.
-
-        Examples of correct responses:
-        - If normal tissue: "A: NonCancer"
-        - If suspicious mass detected: "B: Cancer"
-        - If calcifications concerning: "B: Cancer"
-        - If dense but normal: "A: NonCancer"
-
-        Your classification for this image:""",
-
-            "role_based": """You are an expert radiologist with 20 years of experience in mammography screening.
-
-        Task: Classify this mammogram as NonCancer or Cancer.
-
-        Instructions:
-        1. Analyze the image for masses, calcifications, architectural distortion
-        2. Respond with EXACTLY: "A: NonCancer" or "B: Cancer"
-        3. Do not include explanations
-
-        Classification:""",
-
-            "ultra_strict": """Classify this mammogram.
-
-        Answer format (choose one):
-        A: NonCancer
-        B: Cancer
-
-        Answer:""",
-
-            "medical_context": """Medical context: You are reviewing a screening mammogram.
-
-        Question: Does this mammogram show signs of malignancy?
-
-        Options:
-        A: NonCancer (benign/normal findings)
-        B: Cancer (malignant/suspicious findings)
-
-        Your answer (format "X: Label"):""",
-
-            "binary_choice": """Analyze this mammogram and select the correct classification:
-
-        [ ] A: NonCancer
-        [ ] B: Cancer
-
-        Selected (format "X: Label"):"""
-        }
-
-    def _build_prompt_text(self, headers, use_meta):
-        header_text = ""
-        if use_meta and headers is not None:
-            header_text = (
-                f"Patient age: {headers['age']:.1f} years\n"
-                f"Breast implant present: {headers['breast_implant']}\n"
-                f"View position: {headers['view']}\n\n"
-            )
-        return f"{header_text}Classify this mammogram.\nA: NonCancer\nB: Cancer"
- 
-    def _print_distribution(self, name, examples):
-        dist = Counter(ex["label"] for ex in examples)
-        total = len(examples)
-        class_names = ["NonCancer", "Cancer"]
-        print(f"{name} ({total:,} samples):")
-        for label_idx in sorted(dist):
-            count = dist[label_idx]
-            print(f"  {class_names[label_idx]}: {count:,} ({count/total*100:.1f}%)")
- 
-    def trainMedGemmaLoRA(self, use_meta=True,
-                           output_dir="/hpcstor6/scratch01/a/anya.tongprasith001/medgemma-lora-mydata",
-                           use_4bit=True,
-                           num_train_epochs=8):
-        """
-        LoRA fine-tune MedGemma directly on self.train_ds / self.val_ds
-        (already loaded via self.load()) - no need to reprocess data.
-        Train/val are already balanced 50/50 by sample_data(), so no
-        rebalancing is done here.
-        """
+    def setupMedGemma(self, use_meta=True) :
+        import os
         import torch
-        from datasets import Dataset
+        from huggingface_hub import login
         from transformers import (
             AutoProcessor,
             AutoModelForImageTextToText,
             BitsAndBytesConfig,
         )
-        from peft import LoraConfig
-        from trl import SFTTrainer, SFTConfig
- 
-        MODEL_ID = "google/medgemma-4b-it"
-        CLASS_NAMES = ["NonCancer", "Cancer"]
- 
-        # ---- Reuse already-loaded train_ds/val_ds, convert once ----
-        train_examples = self._tf_batch_to_examples(self.train_ds, use_meta=use_meta)
-        val_examples = self._tf_batch_to_examples(self.val_ds, use_meta=use_meta)
- 
-        print("=" * 60)
-        print("DATASET DISTRIBUTION")
-        print("=" * 60)
-        self._print_distribution("Train", train_examples)
-        self._print_distribution("Val", val_examples)
-        print("=" * 60 + "\n")
- 
-        def to_hf_dataset(examples):
-            records = []
-            for ex in examples:
-                answer = "A: NonCancer" if ex["label"] == 0 else "B: Cancer"
-                prompt_text = self._build_prompt_text(ex["headers"], use_meta)
-                messages = [
-                    {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]},
-                    {"role": "assistant", "content": [{"type": "text", "text": answer}]},
-                ]
-                records.append({"image": ex["image"], "messages": messages, "label": ex["label"]})
-            return Dataset.from_list(records)
- 
-        hf_train_ds = to_hf_dataset(train_examples)
-        hf_eval_ds = to_hf_dataset(val_examples)
- 
-        # ---- Model / processor ----
+
+        run_name = "omama1024_balanced_with_meta" if use_meta else "omama1024_balanced_image_only"
+        print(f"MedGemma run: {run_name}")
+        OUT_DIR = f"/hpcstor6/scratch01/a/anya.tongprasith001/U54REC/medgemma_runs/{run_name}"
+
+        # ====== Loading model======
+        # Hugging face log in
+        HF_TOKEN = "" #os.environ.get("HUGGINGFACE_HUB_TOKEN") or os.environ.get("HF_TOKEN")
+        if HF_TOKEN:
+            login(HF_TOKEN)
+                            
+        MODEL_ID = "google/medgemma-4b-it"  # tutorial checkpoint (gated)
+                            
+        # Require BF16-capable GPU (Ampere+). 4090/A100/H100 are OK.
         major_cc = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
         if major_cc < 8:
-            raise ValueError("Need a BF16-capable GPU (Ampere+).")
- 
+            raise ValueError("This GPU does not support bfloat16. Use Ampere+ (e.g., A100/3090/4090/H100).")
+        # Attention implementation: try flash-attn if installed, else safe eager
+        attn_impl = "flash_attention_2" if os.environ.get("USE_FLASH_ATTENTION_2") == "1" else "eager"
+                            
+        # Optional: 4-bit quant (QLoRA-ready)
+        USE_4BIT = os.environ.get("USE_4BIT", "0") == "1"
         bnb_config = None
-        if use_4bit:
+        if USE_4BIT:
             bnb_config = BitsAndBytesConfig(
                 load_in_4bit=True,
                 bnb_4bit_quant_type="nf4",
                 bnb_4bit_compute_dtype=torch.bfloat16,
                 bnb_4bit_use_double_quant=True,
             )
- 
-        model_kwargs = dict(torch_dtype=torch.bfloat16, attn_implementation="sdpa")
+                        
+        # Load model
+        model_kwargs = dict(
+            attn_implementation=attn_impl,
+            torch_dtype=torch.bfloat16,
+            device_map="auto",        # will place layers on GPU
+        )
         if bnb_config:
             model_kwargs["quantization_config"] = bnb_config
- 
-        print(f"Loading {MODEL_ID} (4bit={use_4bit})")
         model = AutoModelForImageTextToText.from_pretrained(MODEL_ID, **model_kwargs)
+                        
+        # Load processor
         processor = AutoProcessor.from_pretrained(MODEL_ID)
+        # Right padding avoids some batching issues
         if hasattr(processor, "tokenizer") and processor.tokenizer is not None:
             processor.tokenizer.padding_side = "right"
- 
+                            
+        # Labels
+        CLASS_NAMES = ["NonCancer", "Cancer"]
         model.config.id2label = {i: c for i, c in enumerate(CLASS_NAMES)}
         model.config.label2id = {c: i for i, c in enumerate(CLASS_NAMES)}
-        model.config.num_labels = len(CLASS_NAMES)
+        model.config.num_labels = len(CLASS_NAMES) 
+                            
+        # Sanity print
+        print("✓ Model & processor loaded")
+        print("  dtype:", model.dtype)
+        print("  classes:", model.config.id2label)
+        
+        def build_dataset() :
 
-        # ---- LoRA config ----
-        peft_config = LoraConfig(
-            r=16,
-            lora_alpha=16,
-            lora_dropout=0.05,
-            bias="none",
-            target_modules="all-linear",
-            task_type="CAUSAL_LM",
-            #modules_to_save=["lm_head", "embed_tokens"],
-        )
+            # ==== Processor ====
+            """
+            Build the HF dataset directly from self.cancer / self.noncancer
+            (already patient-grouped + shuffled by Util.load()), then format
+            with A/B prompts for MedGemma. No separate method — inline here.
+            """
+            import string
+            from datasets import Dataset, DatasetDict, Features, ClassLabel, Value
+            from collections import Counter
 
-        #  ---- Data collator ----
-        def collate_fn(examples):
-            texts, images = [], []
-            for ex in examples:
-                images.append([ex["image"]])
-                txt = processor.apply_chat_template(
-                    ex["messages"], add_generation_prompt=False, tokenize=False
-                ).strip()
-                texts.append(txt)
- 
-            batch = processor(text=texts, images=images, return_tensors="pt", padding=True)
- 
-            labels = batch["input_ids"].clone()
- 
-            pad_id = processor.tokenizer.pad_token_id
-            if pad_id is not None:
-                labels[labels == pad_id] = -100
- 
-            special = processor.tokenizer.special_tokens_map
-            img_token_ids = set()
-            for k in ("boi_token", "eoi_token", "image_token"):
-                tok = special.get(k, None)
-                if tok is not None:
-                    tid = processor.tokenizer.convert_tokens_to_ids(tok)
-                    if tid is not None and tid != processor.tokenizer.unk_token_id:
-                        img_token_ids.add(tid)
-            img_token_ids.add(262144)  # MedGemma's known image placeholder token id
- 
-            for tid in img_token_ids:
-                labels[labels == tid] = -100
- 
-            batch["labels"] = labels
-            return batch
+            if not self.cancer or not self.noncancer:
+                raise ValueError("self.cancer / self.noncancer are empty — call Util.load() first.")
 
-        #  ---- Training args ----
-        args = SFTConfig(
-            output_dir=output_dir,
-            num_train_epochs=num_train_epochs,
-            per_device_train_batch_size=12,
-            per_device_eval_batch_size=12,
-            gradient_accumulation_steps=4,
-            gradient_checkpointing=True,
-            gradient_checkpointing_kwargs={"use_reentrant": False},
-            optim="paged_adamw_8bit",
-            learning_rate=2e-4,
-            warmup_ratio=0.03,
-            max_grad_norm=0.3,
-            lr_scheduler_type="linear",
-            bf16=True,
-            logging_steps=50,
-            eval_strategy="steps",
-            eval_steps=500,
-            report_to="none",
-            save_strategy="steps",
-            save_total_limit=3,   # keep only the latest checkpoint to save disk space
-            dataset_kwargs={"skip_prepare_dataset": True},
-            remove_unused_columns=False,
-            label_names=["labels"],
-            push_to_hub=False,
-            save_steps=500
-        )
+            # ---------- Patient-level split (same ratios as load_test/sample_data) ----------
+            test_frac = 0.25
+            val_frac_of_trainval = 1 / 3
 
-        #  ---- Trainer ----
-        trainer = SFTTrainer(
-            model=model,
-            args=args,
-            train_dataset=hf_train_ds,
-            eval_dataset=hf_eval_ds,
-            peft_config=peft_config,
-            processing_class=processor,
-            data_collator=collate_fn,
-        )
+            test_amount = int(test_frac * len(self.cancer))
+            test_c, trainval_c = self.cancer[:test_amount], self.cancer[test_amount:]
+            test_nc, trainval_nc = self.noncancer[:test_amount], self.noncancer[test_amount:]
 
-        #  ---- Training ----
-        print("Starting training...\n")
-        trainer.train()
- 
-        # Save the raw LoRA adapter (small, for archival/inspection)
-        trainer.save_model(output_dir)
-        processor.save_pretrained(output_dir)
-        print(f"\n✓ Done. Output in : {output_dir}")
- 
-        # Merge LoRA weights into the base model and save a full, standalone
-        # checkpoint so it can be loaded directly via pipeline() later,
-        # the same way as any other model repo.
-        merged_dir = f"{output_dir}-merged"
-        merged_model = trainer.model.merge_and_unload()
-        merged_model.save_pretrained(merged_dir)
-        processor.save_pretrained(merged_dir)
-        print(f"✓ Merged model saved to: {merged_dir}")
- 
-        if cleanup_checkpoints:
-            import shutil
-            import glob as glob_module
-            ckpt_dirs = glob_module.glob(os.path.join(output_dir, "checkpoint-*"))
-            for ckpt_dir in ckpt_dirs:
-                shutil.rmtree(ckpt_dir, ignore_errors=True)
-                print(f"🗑️  Removed intermediate checkpoint: {ckpt_dir}")
- 
-        self.medgemma_finetuned_path = merged_dir
-        return trainer
- 
-    def setupMedGemma(self, use_meta=True, model_id="edziocodes/medgemma-breast-cancer") :
-        from transformers import pipeline
-        import torch
- 
-        # Check if model is already loaded to avoid OOM errors
-        if not hasattr(self, "pipe") or getattr(self, "_pipe_model_id", None) != model_id:
-            self.pipe = pipeline(
-                "image-text-to-text",
-                model=model_id,
-                torch_dtype=torch.bfloat16,
-                device="cuda" if torch.cuda.is_available() else "cpu",
-                token=os.environ.get("HF_TOKEN"),  # uses cached `hf auth login` token if unset
-            )
-            self._pipe_model_id = model_id
-            print(f"✓ Model loaded on: {self.pipe.device} ({model_id})")
-        else:
-            print(f"✓ Model already loaded on: {self.pipe.device} ({model_id})")
- 
-        test_examples = self._tf_batch_to_examples(self.test_ds, use_meta=use_meta)
+            test_c_data = self._assign_data(test_c)
+            test_nc_data = self._assign_data(test_nc)
+            trainval_c_data = self._assign_data(trainval_c)
+            trainval_nc_data = self._assign_data(trainval_nc)
 
-        y_true, y_pred = [], []
-        debug_log = []
-        n_unparsed = 0
+            # Balance image counts after the patient-level split. Separate seeded RNGs
+            # make the membership and ordering identical for every use_meta setting.
+            split_rng = random.Random(self.random_seed)
+            split_rng.shuffle(trainval_c_data)
+            split_rng.shuffle(trainval_nc_data)
+            trainval_nc_data = trainval_nc_data[:len(trainval_c_data)]
 
-        for ex in test_examples:
-            raw_text = self._prompt(ex["image"], self.pipe, use_meta, ex["headers"]).strip()
+            if not test_nc_data:
+                raise ValueError("No non-cancer images are available for the test split.")
+            test_rng = random.Random(self.random_seed + 3)
+            if len(test_nc_data) < len(test_c_data):
+                test_nc_data += test_rng.choices(test_nc_data, k=len(test_c_data) - len(test_nc_data))
+            else:
+                test_nc_data = test_nc_data[:len(test_c_data)]
 
-            pred, reason = postprocess_text_to_label_lenient(
-                raw_text, true_label=ex["label"], debug_log=debug_log
-            )
+            n_train = int((1 - val_frac_of_trainval) * len(trainval_c_data))
+            train_records = trainval_c_data[:n_train] + trainval_nc_data[:n_train]
+            val_records = trainval_c_data[n_train:] + trainval_nc_data[n_train:]
+            test_records = test_c_data + test_nc_data
 
-            if pred == -1:
-                n_unparsed += 1
-                continue  # skip so y_true/y_pred stay aligned
+            random.Random(self.random_seed + 1).shuffle(train_records)
+            random.Random(self.random_seed + 2).shuffle(val_records)
+            test_rng.shuffle(test_records)
 
-            y_pred.append(pred)
-            y_true.append(ex["label"])
+            # record tuple shape: (img_path, [window_min, window_max], label, [age, breastimplant, view])
+            CLASSES = ["NonCancer", "Cancer"]
 
-        if n_unparsed:
-            print(f"\u26a0\ufe0f  {n_unparsed}/{len(test_examples)} outputs were unparseable and skipped.")
-        self.medgemma_debug_log = debug_log  # inspect later, e.g. df = pd.DataFrame(self.medgemma_debug_log)
 
-        self._calculate_scores(y_pred, y_true)
-        return y_true, y_pred
- 
-    def _prompt(self, image=None, pipe=None, use_meta=True, headers=None) :
-        if use_meta :
-            header_text = ""
-            if headers is not None:
-                header_text = (
-                    f"Patient age: {headers['age']:.1f} years\n"
-                    f"Breast implant present: {headers['breast_implant']}\n"
-                    f"View position: {headers['view']}\n\n"
+            if use_meta:
+                features = Features({
+                    "image_path": Value("string"),
+                    "label": ClassLabel(names=CLASSES),
+                    "age": Value("float32"),
+                    "breast_implant": Value("string"),
+                    "view": Value("string"),
+                })
+            else:
+                features = Features({
+                    "image_path": Value("string"),
+                    "label": ClassLabel(names=CLASSES),
+                })
+
+            def make_split(records):
+                if use_meta:
+                    return Dataset.from_dict(
+                        {
+                            "image_path": [r[0] for r in records],
+                            "label": [int(r[2]) for r in records],
+                            "age": [float(r[3][0]) for r in records],
+                            "breast_implant": [str(r[3][1] or "Unknown") for r in records],
+                            "view": [str(r[3][2] or "Unknown") for r in records],
+                        },
+                        features=features,
+                    )
+                return Dataset.from_dict(
+                    {
+                        "image_path": [r[0] for r in records],
+                        "label": [int(r[2]) for r in records],
+                    },
+                    features=features,
                 )
- 
-            # Ask about specific conditions
-            messages = [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image", "image": image},
-                        {"type": "text", "text": f"{header_text}Classify this mammogram.\nA: NonCancer\nB: Cancer"}
-                    ]
-                }
-            ]
-            output = pipe(text=messages, max_new_tokens=500)
-            return output[0]["generated_text"][-1]["content"]
- 
-        # Ask about specific conditions
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "image": image},
-                    {"type": "text", "text": "Classify this mammogram.\nA: NonCancer\nB: Cancer"}
+
+            data = DatasetDict({
+                "train": make_split(train_records),
+                "validation": make_split(val_records),
+                "test": make_split(test_records),
+            })
+            print("="*60)
+            print("Built MedGemma dataset from self.cancer / self.noncancer (patient-level split)")
+            print("="*60)
+            print("Loaded:", data)
+
+            # Verify balance
+            train_dist = Counter(data["train"]["label"])
+            val_dist = Counter(data["validation"]["label"])
+
+            print(f"\nDetected classes: {CLASSES}")
+            print(f"\nTrain distribution:")
+            for label_idx, count in sorted(train_dist.items()):
+                print(f"  {CLASSES[label_idx]}: {count:,} ({count/len(data['train'])*100:.1f}%)")
+            print(f"\nValidation distribution:")
+            for label_idx, count in sorted(val_dist.items()):
+                print(f"  {CLASSES[label_idx]}: {count:,} ({count/len(data['validation'])*100:.1f}%)")
+
+            # ---------- Format with A/B prefixes ----------
+            letters = list(string.ascii_uppercase)
+            CLASS_PROMPTS = [f"{letters[i]}: {name}" for i, name in enumerate(CLASSES)]
+            options_text = "\n".join(CLASS_PROMPTS)
+
+            # Prompt for mammogram classification
+            PROMPT = f"Classify this mammogram.\n{options_text}"
+
+            def build_prompt(example):
+                if not use_meta:
+                    return PROMPT
+
+                age = example["age"]
+                age_text = f"{age:.1f} years" if age >= 0 else "Unknown"
+                return (
+                    f"{PROMPT}\n"
+                    f"Patient metadata: age={age_text}; "
+                    f"breast implant={example['breast_implant']}; "
+                    f"view={example['view']}"
+                )
+
+            print(f"\nPrompt format:")
+            print(f"{'-'*60}")
+            print(PROMPT)
+            print(f"{'-'*60}\n")
+
+            # ---------- Format each example into chat-style messages ----------
+            def format_data(example):
+                example["messages"] = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image"},
+                            {"type": "text", "text": build_prompt(example)},
+                        ],
+                    },
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": CLASS_PROMPTS[example["label"]]},
+                        ],
+                    },
                 ]
-            }
-        ]
-        output = pipe(text=messages, max_new_tokens=500)
-        return output[0]["generated_text"][-1]["content"]
+                return example
+
+            formatted = DatasetDict({
+                "train": data["train"].map(format_data, desc="Formatting train"),
+                "validation": data["validation"].map(format_data, desc="Formatting val"),
+                "test": data["test"].map(format_data, desc="Formatting test"),
+            })
+
+            self.train_ds = formatted["train"]
+            self.val_ds = formatted["validation"]
+            self.test_ds = formatted["test"]
+
+            # Quick peek
+            print("Sample message format:")
+            print(formatted["train"][0]["messages"])
+            print()
+
+        # ---------- NPZ -> PIL helper ----------
+        from PIL import Image as PILImage
+        def load_npz_as_pil(path: str) -> PILImage:
+            with np.load(path, mmap_mode="r") as data:
+                arr = data["data"]
+            # Ensure HxWxC (RGB)
+            if arr.ndim == 2:
+                arr = np.stack([arr, arr, arr], axis=-1)
+            elif arr.ndim == 3 and arr.shape[-1] == 1:
+                arr = np.repeat(arr, 3, axis=-1)
+            # Convert to uint8 [0..255]
+            if arr.dtype != np.uint8:
+                arr = arr.astype(np.float32)
+                a, b = np.percentile(arr, [0.5, 99.5])
+                if b > a:
+                    arr = np.clip((arr - a) / (b - a), 0, 1)
+                else:
+                    arr = np.clip(arr, 0, 1)
+                arr = (arr * 255.0).round().astype(np.uint8)
+            return PILImage.fromarray(arr, mode="RGB")
+
+        def training() :
+            # ======= Training =========
+            from peft import LoraConfig
+            from trl import SFTTrainer, SFTConfig
+
+            # ----------------- LoRA config -----------------
+            peft_config = LoraConfig(
+                r=16,
+                lora_alpha=16,
+                lora_dropout=0.05,
+                bias="none",
+                target_modules="all-linear",
+                task_type="CAUSAL_LM",
+                modules_to_save=["lm_head", "embed_tokens"],
+            )
+
+            # ----------------- Data collator -----------------
+            def collate_fn(examples: list[dict]):
+                texts = []
+                images = []
+                for ex in examples:
+                    images.append([load_npz_as_pil(ex["image_path"])])
+                    txt = processor.apply_chat_template(
+                        ex["messages"],
+                        add_generation_prompt=False,
+                        tokenize=False
+                    ).strip()
+                    texts.append(txt)
+
+                batch = processor(text=texts, images=images, return_tensors="pt", padding=True)
+
+                # Labels = input_ids, mask padding and image tokens
+                labels = batch["input_ids"].clone()
+
+                # mask pad
+                pad_id = processor.tokenizer.pad_token_id
+                if pad_id is not None:
+                    labels[labels == pad_id] = -100
+
+                # mask image tokens
+                special = processor.tokenizer.special_tokens_map
+                img_token_ids = set()
+                for k in ("boi_token", "eoi_token", "image_token"):
+                    tok = special.get(k, None)
+                    if tok is not None:
+                        tid = processor.tokenizer.convert_tokens_to_ids(tok)
+                        if tid is not None and tid != processor.tokenizer.unk_token_id:
+                            img_token_ids.add(tid)
+                img_token_ids.add(262144)
+
+                for tid in img_token_ids:
+                    labels[labels == tid] = -100
+
+                batch["labels"] = labels
+                return batch
+
+            # ----------------- Training args -----------------
+            # With balanced data, we don't need class weights!
+            # Standard training should work well now.
+
+            args = SFTConfig(
+                output_dir=OUT_DIR,
+                num_train_epochs=8,
+                per_device_train_batch_size=2,
+                per_device_eval_batch_size=2,
+                gradient_accumulation_steps=24,
+                gradient_checkpointing=True,
+                gradient_checkpointing_kwargs={"use_reentrant": False},
+                optim="adamw_torch_fused",
+                learning_rate=2e-4,
+                warmup_ratio=0.03,
+                max_grad_norm=0.3,
+                lr_scheduler_type="linear",
+                bf16=True,
+                logging_steps=50,
+                eval_steps=500,
+                report_to="none",
+                dataset_kwargs={"skip_prepare_dataset": True},
+                remove_unused_columns=False,
+                dataloader_num_workers=4,
+                label_names=["labels"],
+                push_to_hub=False,
+                save_strategy="steps",
+                save_steps=500,  # More frequent saves since dataset is smaller
+                save_total_limit=3
+            )
+
+            # ----------------- Trainer -----------------
+            trainer = SFTTrainer(
+                model=model,
+                args=args,
+                train_dataset=self.train_ds,
+                eval_dataset=self.val_ds,
+                peft_config=peft_config,
+                processing_class=processor,
+                data_collator=collate_fn,
+            )
+
+            trainer.train()
+            
+            print("\n" + "="*60)
+            print("💾 SAVING MODEL")
+            print("="*60)
+            trainer.save_model(OUT_DIR)
+            processor.save_pretrained(OUT_DIR)
+            print(f"✓ Done. Output in: {OUT_DIR}")
+            print("\n💡 Next step:")
+            print(f"  Update evaluation script to use: {OUT_DIR}")
+            print("="*60 + "\n")
+
+        def evaluation() :
+            # ===== Evaluation =======
+            DEBUG_LOG_FILE = "/hpcstor6/scratch01/a/anya.tongprasith001/U54REC/medgemma_runs/evaluation_debug.jsonl"
+            BASE_ID  = "google/medgemma-4b-it"   # baseline (gated—needs token/login)
+            # keep HF caches off home (optional but recommended)
+            os.environ.setdefault("HF_DATASETS_CACHE", "/hpcstor6/scratch01/a/anya.tongprasith001/.hf_cache/datasets")
+            os.environ.setdefault("TRANSFORMERS_CACHE", "/hpcstor6/scratch01/a/anya.tongprasith001/.hf_cache/transformers")
+
+            REFERENCES = self.test_ds["label"]
+
+            # Build prompts (user turn only; model will complete the answer)
+            def chat_to_prompt(chat_turns, prompt_processor):
+                user_turns = [turn for turn in chat_turns if turn["role"] == "user"]
+                return prompt_processor.apply_chat_template(
+                    user_turns,
+                    add_generation_prompt=True,
+                    tokenize=False,
+                )
+
+            # ---------- LENIENT PARSER (DataCamp-style) WITH NEGATION HANDLING ----------
+            def postprocess_text_to_label_lenient(text: str, true_label: int = None, debug_log: list = None) -> Tuple[int, str]:
+                """
+                Lenient parser that accepts substring matches with normalization.
+                CRITICAL: Handles negations like "no cancer", "not cancer", "no signs of cancer"
+                Returns: (predicted_label, reason)
+    
+                Based on DataCamp tutorial approach with improvements for robustness.
+                """
+                raw_text = text  # Keep original for logging
+                t = text.strip().lower()  # Normalize: lowercase and strip
+    
+                # Priority 1: Check for "B: Cancer" or "B:Cancer" or "B Cancer" patterns (exact format from training)
+                if re.search(r'b\s*:?\s*cancer', t):
+                    if debug_log is not None:
+                        debug_log.append({
+                            "raw_output": raw_text,
+                            "normalized": t,
+                            "predicted": 1,
+                            "true_label": true_label,
+                            "reason": "matched_pattern_b_cancer",
+                            "correct": true_label == 1 if true_label is not None else None
+                        })
+                    return 1, "matched_pattern_b_cancer"
+    
+                # Priority 2: Check for "A: NonCancer" or "A:NonCancer" or "A NonCancer" patterns
+                if re.search(r'a\s*:?\s*noncancer', t):
+                    if debug_log is not None:
+                        debug_log.append({
+                            "raw_output": raw_text,
+                            "normalized": t,
+                            "predicted": 0,
+                            "true_label": true_label,
+                            "reason": "matched_pattern_a_noncancer",
+                            "correct": true_label == 0 if true_label is not None else None
+                        })
+                    return 0, "matched_pattern_a_noncancer"
+    
+                # Priority 3: Check for NEGATIONS before checking for "cancer"
+                # Patterns like "no cancer", "not cancer", "no obvious signs of cancer", "no signs of cancer"
+                negation_patterns = [
+                    r'non-?cancerous',  # "non-cancerous", "noncancerous" - MUST BE FIRST!
+                    r'no\s+(?:obvious\s+)?(?:signs?\s+of\s+)?cancer',  # "no cancer", "no signs of cancer", "no obvious signs of cancer"
+                    r'not\s+cancer',  # "not cancer"
+                    r'no\s+(?:evidence|indication)\s+of\s+cancer',  # "no evidence of cancer"
+                    r'does\s+not\s+(?:appear|seem)\s+(?:to\s+(?:be|have)\s+)?cancer',  # "does not appear to be cancer"
+                    r'doesn?\'?t\s+suggest\s+(?:malignancy|cancer)',  # "doesn't suggest malignancy", "don't suggest malignancy"
+                    r'negative\s+for\s+cancer',  # "negative for cancer"
+                    r'normal.*no.*cancer',  # "normal... no cancer"
+                    r'absence\s+of.*(?:masses|cancer)',  # "absence of any obvious masses"
+                    r'normal\s+finding',  # "normal finding"
+                    r'benign',  # benign = not cancer
+                ]
+    
+                for pattern in negation_patterns:
+                    if re.search(pattern, t):
+                        if debug_log is not None:
+                            debug_log.append({
+                                "raw_output": raw_text,
+                                "normalized": t,
+                                "predicted": 0,
+                                "true_label": true_label,
+                                "reason": f"negation_detected: {pattern}",
+                                "correct": true_label == 0 if true_label is not None else None
+                            })
+                        return 0, f"negation_detected: {pattern}"
+    
+                # Priority 4: Check for substring "noncancer" (must come before general "cancer")
+                if "noncancer" in t:
+                    if debug_log is not None:
+                        debug_log.append({
+                            "raw_output": raw_text,
+                            "normalized": t,
+                            "predicted": 0,
+                            "true_label": true_label,
+                            "reason": "substring_noncancer",
+                            "correct": true_label == 0 if true_label is not None else None
+                        })
+                    return 0, "substring_noncancer"
+    
+                # Priority 5: Simple substring match for "cancer" (but only if NOT negated above)
+                # Check for positive cancer indicators
+                positive_cancer_patterns = [
+                    r'(?:suspicious|possible|probable|likely)\s+(?:\w+\s+){0,3}cancer',  # "suspicious cancer", "likely cancer"
+                    r'(?:suggests?|indicates?)\s+(?:\w+\s+){0,3}(?:malignancy|cancer)',  # "suggests cancer/malignancy"
+                    r'classification\s+is\s+(?:\*\*)?b\s*:?\s*cancer',  # "classification is B: Cancer"
+                    r'therefore.*b\s*:?\s*cancer',  # "therefore B: Cancer"
+                ]
+    
+                for pattern in positive_cancer_patterns:
+                    if re.search(pattern, t):
+                        if debug_log is not None:
+                            debug_log.append({
+                                "raw_output": raw_text,
+                                "normalized": t,
+                                "predicted": 1,
+                                "true_label": true_label,
+                                "reason": f"positive_cancer_pattern: {pattern}",
+                                "correct": true_label == 1 if true_label is not None else None
+                            })
+                        return 1, f"positive_cancer_pattern: {pattern}"
+    
+                # Priority 6: Generic "cancer" substring (fallback - use cautiously)
+                # Only match if it's not already caught by negations above
+                if "cancer" in t:
+                    if debug_log is not None:
+                        debug_log.append({
+                            "raw_output": raw_text,
+                            "normalized": t,
+                            "predicted": 1,
+                            "true_label": true_label,
+                            "reason": "substring_cancer_generic",
+                            "correct": true_label == 1 if true_label is not None else None
+                        })
+                    return 1, "substring_cancer_generic"
+    
+                # Priority 7: Check for just "A" or "B" alone (sometimes model outputs just the letter)
+                if re.search(r'\bb\b', t):  # \b for word boundary
+                    if debug_log is not None:
+                        debug_log.append({
+                            "raw_output": raw_text,
+                            "normalized": t,
+                            "predicted": 1,
+                            "true_label": true_label,
+                            "reason": "matched_letter_b",
+                            "correct": true_label == 1 if true_label is not None else None
+                        })
+                    return 1, "matched_letter_b"
+    
+                if re.search(r'\ba\b', t):
+                    if debug_log is not None:
+                        debug_log.append({
+                            "raw_output": raw_text,
+                            "normalized": t,
+                            "predicted": 0,
+                            "true_label": true_label,
+                            "reason": "matched_letter_a",
+                            "correct": true_label == 0 if true_label is not None else None
+                        })
+                    return 0, "matched_letter_a"
+    
+                # Failed to parse - mark as invalid
+                if debug_log is not None:
+                    debug_log.append({
+                        "raw_output": raw_text,
+                        "normalized": t,
+                        "predicted": -1,
+                        "true_label": true_label,
+                        "reason": "unparseable",
+                        "correct": None
+                    })
+                return -1, "unparseable"
+
+            # ---------- batch predict WITH DEBUG LOGGING ----------
+            def batch_predict(prompts, images, model, processor, *, batch_size=32, device="cuda", 
+                    dtype=torch.bfloat16, debug_log=None, **gen_kwargs):
+                """
+                Batch prediction with optional debug logging.
+
+                Args:
+                    debug_log: If provided, will collect debug info for all predictions
+                """
+                preds = []
+                raw_outputs = []  # Store raw decoded text
+
+                for i in range(0, len(prompts), batch_size):
+                    texts = prompts[i: i+batch_size]
+                    imgs  = [[im] for im in images[i: i+batch_size]]  # list of lists (one image)
+                    enc = processor(text=texts, images=imgs, padding=True, return_tensors="pt").to(device)
+
+                    # cast only floating tensors to dtype
+                    for k, v in enc.items():
+                        if torch.is_floating_point(v):
+                            enc[k] = v.to(dtype)
+
+                    # record prompt lengths to slice generation
+                    plen = enc["input_ids"].shape[1]
+        
+                    with torch.inference_mode():
+                        out = model.generate(
+                            **enc,
+                            max_new_tokens=40,
+                            do_sample=False,
+                            **gen_kwargs
+                        )
+        
+                    # decode continuation only
+                    for idx, seq in enumerate(out):
+                        ans = processor.decode(seq[plen:], skip_special_tokens=True)
+                        raw_outputs.append(ans)
+
+                        # Get true label for this sample
+                        true_label = REFERENCES[i + idx]
+            
+                        # Use lenient parser with debug logging
+                        pred, reason = postprocess_text_to_label_lenient(ans, true_label, debug_log)
+                        preds.append(pred)
+
+                return preds, raw_outputs
+
+            # ---------- DEBUG: Sample raw outputs ----------
+            def analyze_raw_outputs(raw_outputs, predictions, references, n_samples=10):
+                """Analyze raw model outputs to understand prediction patterns."""
+                print("\n" + "="*60)
+                print("🔍 RAW OUTPUT ANALYSIS (Sample)")
+                print("="*60)
+    
+                # Show examples of each category
+                categories = {
+                    "Correct NonCancer": [],
+                    "Correct Cancer": [],
+                    "Incorrect NonCancer": [],
+                    "Incorrect Cancer": [],
+                    "Invalid": []
+                }
+    
+                for i, (raw, pred, ref) in enumerate(zip(raw_outputs, predictions, references)):
+                    if pred == -1:
+                        categories["Invalid"].append((i, raw, pred, ref))
+                    elif pred == ref:
+                        if ref == 0:
+                            categories["Correct NonCancer"].append((i, raw, pred, ref))
+                        else:
+                            categories["Correct Cancer"].append((i, raw, pred, ref))
+                    else:
+                        if pred == 0:
+                            categories["Incorrect NonCancer"].append((i, raw, pred, ref))
+                        else:
+                            categories["Incorrect Cancer"].append((i, raw, pred, ref))
+    
+                # Print samples from each category
+                for category, samples in categories.items():
+                    print(f"\n📌 {category} ({len(samples)} total):")
+                    for i, (idx, raw, pred, ref) in enumerate(samples[:n_samples]):
+                        true_label = CLASS_NAMES[ref]
+                        pred_label = CLASS_NAMES[pred] if pred in (0, 1) else "INVALID"
+                        print(f"  [{i+1}] Sample {idx}: True={true_label}, Pred={pred_label}")
+                        print(f"      Output: {repr(raw[:200])}")  # Show first 200 chars
+    
+                print("="*60 + "\n")
+
+            # ---------- load fine-tuned ----------
+
+            import gc; gc.collect()
+            from transformers import (
+                AutoModelForImageTextToText,
+                AutoProcessor,
+                GenerationConfig,
+            )
+            torch.cuda.empty_cache()
+            print("\n" + "="*60)
+            print("🟢 LOADING FINE-TUNED MODEL")
+            print("="*60)
+            processor_ft = AutoProcessor.from_pretrained(OUT_DIR)
+            tok_ft = processor_ft.tokenizer
+            # Fix padding side for decoder-only generation
+            tok_ft.padding_side = "left"
+
+            ft = AutoModelForImageTextToText.from_pretrained(
+                OUT_DIR,
+                torch_dtype=torch.bfloat16,
+                attn_implementation="sdpa",
+            ).to("cuda").eval()
+
+            # Set generation config
+            gen_cfg = GenerationConfig.from_pretrained(BASE_ID)
+            gen_cfg.update(
+                do_sample=False,
+                top_k=None,
+                top_p=None,
+                cache_implementation="dynamic",
+            )
+            ft.generation_config = gen_cfg
+            ft.config.pad_token_id            = tok_ft.pad_token_id
+            ft.generation_config.pad_token_id = tok_ft.pad_token_id
+            print("="*60 + "\n")
+
+            # Build prompts/images
+            prompts = [chat_to_prompt(c, processor_ft) for c in self.test_ds["messages"]]
+            images = [load_npz_as_pil(p) for p in self.test_ds["image_path"]]
+
+            print(f"Eval set: {len(prompts)} samples")
+            print(f"Using lenient parser (DataCamp-style)")
+            print("="*60 + "\n")        
+
+            # ---------- fine-tuned predictions WITH DEBUG ----------
+            print("Running fine-tuned inference with debug logging...")
+            finetuned_debug_log = []
+            af_preds, af_raw_outputs = batch_predict(
+                prompts, images, ft, processor_ft, 
+                batch_size=8,
+                debug_log=finetuned_debug_log
+            )
+
+            print("\n" + "🟢 FINE-TUNED MODEL EVALUATION " + "🟢")
+
+            # Analyze raw outputs
+            analyze_raw_outputs(af_raw_outputs, af_preds, REFERENCES, n_samples=5)
+
+            # ---------- SAVE DEBUG LOGS ----------
+            print("\n" + "="*60)
+            print("💾 SAVING DEBUG LOGS")
+            print("="*60)
+
+            # Make sure if have directory
+            os.makedirs(os.path.dirname(DEBUG_LOG_FILE), exist_ok=True)
+
+            # Save finetuned debug log
+            finetuned_debug_file = DEBUG_LOG_FILE.replace(".jsonl", "_finetuned.jsonl")
+            with open(finetuned_debug_file, 'w') as f:
+                for entry in finetuned_debug_log:
+                    f.write(json.dumps(entry) + '\n')
+            print(f"Fine-tuned debug log saved to: {finetuned_debug_file}")
+            print(f"  Total entries: {len(finetuned_debug_log)}")
+
+            # Analyze debug logs
+            print("\nFine-tuned parser reasons:")
+            finetuned_reasons = Counter(entry['reason'] for entry in finetuned_debug_log)
+            for reason, count in finetuned_reasons.most_common():
+                print(f"  {reason}: {count} ({count/len(finetuned_debug_log)*100:.1f}%)")
+
+            print("="*60 + "\n")
+
+            # Score calculation
+            af_preds_arr = np.array(af_preds)
+            references_arr = np.array(REFERENCES)
  
+            valid_mask = af_preds_arr != -1
+            n_invalid = int((~valid_mask).sum())
+            if n_invalid > 0:
+                print(f"⚠️  {n_invalid}/{len(af_preds_arr)} predictions were unparseable and are excluded from scoring.")
+ 
+            y_pred = af_preds_arr[valid_mask].astype(int)
+            y_true = references_arr[valid_mask].astype(int)
+ 
+            print("\n" + "="*60)
+            print("🟢 FINE-TUNED MODEL — FINAL SCORES (same calc as predict())")
+            print("="*60)
+            self._calculate_scores(y_pred=y_pred, y_true=y_true)
+
+        build_dataset()
+        training()
+        evaluation()
 
     def train(self) :
         # Early stopping callbacks
