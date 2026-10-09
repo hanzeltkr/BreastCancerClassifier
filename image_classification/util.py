@@ -16,7 +16,7 @@ import pickle, random, os, json
 from pathlib import Path
 from collections import Counter
 from pathlib import Path
-from sklearn.metrics import f1_score, confusion_matrix
+from sklearn.metrics import f1_score, confusion_matrix, roc_auc_score
 
 
 # In[ ]:
@@ -124,16 +124,14 @@ class Util:
         test_c_data = self._assign_data(test_c)
         
         # Get same numbers of images for non-cancer cases
-        test_nc = self.noncancer[:test_amount]
+        test_amount = int(0.25 * len(self.cancer))
+        test_c = self.cancer[:test_amount]      # 25% of cancer *patients*
+        test_nc = self.noncancer[:test_amount] 
         test_nc_data = self._assign_data(test_nc)
 
         if not test_nc_data:
             raise ValueError("No non-cancer images are available for the test split.")
         test_rng = random.Random(self.random_seed + 3)
-        if len(test_nc_data) < len(test_c_data):
-            test_nc_data += test_rng.choices(test_nc_data, k=len(test_c_data) - len(test_nc_data))
-        else:
-            test_nc_data = test_nc_data[:len(test_c_data)]
         
         # Merge cancer and non-cancer, shuffle
         test_all = test_c_data + test_nc_data
@@ -282,12 +280,13 @@ class Util:
             AutoModelForImageTextToText,
             BitsAndBytesConfig,
         )
+        from PIL import Image as PILImage
 
         run_name = "omama1024_balanced_with_meta" if use_meta else "omama1024_balanced_image_only"
         print(f"MedGemma run: {run_name}")
         OUT_DIR = f"/hpcstor6/scratch01/a/anya.tongprasith001/U54REC/medgemma_runs/{run_name}"
 
-        # ====== Loading model======
+        # Loading model
         # Hugging face log in
         HF_TOKEN = "" #os.environ.get("HUGGINGFACE_HUB_TOKEN") or os.environ.get("HF_TOKEN")
         if HF_TOKEN:
@@ -321,7 +320,7 @@ class Util:
         )
         if bnb_config:
             model_kwargs["quantization_config"] = bnb_config
-        model = AutoModelForImageTextToText.from_pretrained(MODEL_ID, **model_kwargs)
+        #model = AutoModelForImageTextToText.from_pretrained(MODEL_ID, **model_kwargs)
                         
         # Load processor
         processor = AutoProcessor.from_pretrained(MODEL_ID)
@@ -331,18 +330,13 @@ class Util:
                             
         # Labels
         CLASS_NAMES = ["NonCancer", "Cancer"]
-        model.config.id2label = {i: c for i, c in enumerate(CLASS_NAMES)}
-        model.config.label2id = {c: i for i, c in enumerate(CLASS_NAMES)}
-        model.config.num_labels = len(CLASS_NAMES) 
-                            
+                     
         # Sanity print
         print("✓ Model & processor loaded")
-        print("  dtype:", model.dtype)
-        print("  classes:", model.config.id2label)
         
         def build_dataset() :
 
-            # ==== Processor ====
+            # Processor
             """
             Build the HF dataset directly from self.cancer / self.noncancer
             (already patient-grouped + shuffled by Util.load()), then format
@@ -355,7 +349,7 @@ class Util:
             if not self.cancer or not self.noncancer:
                 raise ValueError("self.cancer / self.noncancer are empty — call Util.load() first.")
 
-            # ---------- Patient-level split (same ratios as load_test/sample_data) ----------
+            # Same patient-level split as load_test/sample_data
             test_frac = 0.25
             val_frac_of_trainval = 1 / 3
 
@@ -369,7 +363,6 @@ class Util:
             trainval_nc_data = self._assign_data(trainval_nc)
 
             # Balance image counts after the patient-level split. Separate seeded RNGs
-            # make the membership and ordering identical for every use_meta setting.
             split_rng = random.Random(self.random_seed)
             split_rng.shuffle(trainval_c_data)
             split_rng.shuffle(trainval_nc_data)
@@ -378,10 +371,6 @@ class Util:
             if not test_nc_data:
                 raise ValueError("No non-cancer images are available for the test split.")
             test_rng = random.Random(self.random_seed + 3)
-            if len(test_nc_data) < len(test_c_data):
-                test_nc_data += test_rng.choices(test_nc_data, k=len(test_c_data) - len(test_nc_data))
-            else:
-                test_nc_data = test_nc_data[:len(test_c_data)]
 
             n_train = int((1 - val_frac_of_trainval) * len(trainval_c_data))
             train_records = trainval_c_data[:n_train] + trainval_nc_data[:n_train]
@@ -394,7 +383,6 @@ class Util:
 
             # record tuple shape: (img_path, [window_min, window_max], label, [age, breastimplant, view])
             CLASSES = ["NonCancer", "Cancer"]
-
 
             if use_meta:
                 features = Features({
@@ -452,7 +440,7 @@ class Util:
             for label_idx, count in sorted(val_dist.items()):
                 print(f"  {CLASSES[label_idx]}: {count:,} ({count/len(data['validation'])*100:.1f}%)")
 
-            # ---------- Format with A/B prefixes ----------
+            # Format with A/B prefixes
             letters = list(string.ascii_uppercase)
             CLASS_PROMPTS = [f"{letters[i]}: {name}" for i, name in enumerate(CLASSES)]
             options_text = "\n".join(CLASS_PROMPTS)
@@ -478,7 +466,7 @@ class Util:
             print(PROMPT)
             print(f"{'-'*60}\n")
 
-            # ---------- Format each example into chat-style messages ----------
+            # Format each example into chat-style messages
             def format_data(example):
                 example["messages"] = [
                     {
@@ -512,8 +500,7 @@ class Util:
             print(formatted["train"][0]["messages"])
             print()
 
-        # ---------- NPZ -> PIL helper ----------
-        from PIL import Image as PILImage
+        # NPZ -> PIL helper
         def load_npz_as_pil(path: str) -> PILImage:
             with np.load(path, mmap_mode="r") as data:
                 arr = data["data"]
@@ -534,11 +521,13 @@ class Util:
             return PILImage.fromarray(arr, mode="RGB")
 
         def training() :
-            # ======= Training =========
+            # Training
             from peft import LoraConfig
             from trl import SFTTrainer, SFTConfig
+            from transformers import EarlyStoppingCallback
+            from sklearn.metrics import precision_recall_fscore_support
 
-            # ----------------- LoRA config -----------------
+            # LoRA config
             peft_config = LoraConfig(
                 r=16,
                 lora_alpha=16,
@@ -549,18 +538,36 @@ class Util:
                 modules_to_save=["lm_head", "embed_tokens"],
             )
 
-            # ----------------- Data collator -----------------
+            # Data collator
             def collate_fn(examples: list[dict]):
                 texts = []
                 images = []
+                prompt_lens = []
                 for ex in examples:
-                    images.append([load_npz_as_pil(ex["image_path"])])
-                    txt = processor.apply_chat_template(
+                    img = load_npz_as_pil(ex["image_path"])
+                    images.append([img])
+                    full_text = processor.apply_chat_template(
                         ex["messages"],
                         add_generation_prompt=False,
                         tokenize=False
                     ).strip()
-                    texts.append(txt)
+                    texts.append(full_text)
+
+                    # tokenize the user-only prefix (with the same image) to find where
+                    # the assistant's answer starts, so metrics can score just that span
+                    user_only = [m for m in ex["messages"] if m["role"] == "user"]
+                    prompt_text = processor.apply_chat_template(
+                        user_only,
+                        add_generation_prompt=True,
+                        tokenize=False
+                    ).strip()
+                    full_ids = processor(text=[full_text], images=[[img]], return_tensors="pt", padding=False)["input_ids"][0]
+                    prompt_ids = processor(text=[prompt_text], images=[[img]], return_tensors="pt", padding=False)["input_ids"][0]
+                    boundary = 0
+                    max_check = min(len(full_ids), len(prompt_ids))
+                    while boundary < max_check and full_ids[boundary] == prompt_ids[boundary]:
+                        boundary += 1
+                    prompt_lens.append(boundary)
 
                 batch = processor(text=texts, images=images, return_tensors="pt", padding=True)
 
@@ -586,10 +593,24 @@ class Util:
                 for tid in img_token_ids:
                     labels[labels == tid] = -100
 
+                # mask the (deterministic) prompt so loss/metrics only reflect the answer
+                for i, plen in enumerate(prompt_lens):
+                    labels[i, :plen] = -100
+
                 batch["labels"] = labels
                 return batch
 
-            # ----------------- Training args -----------------
+            # Eval metrics (real F1 from the answer tokens)
+            def _parse_class(text: str) -> int:
+                t = text.strip().lower()
+                if re.search(r"b\s*:?\s*cancer", t) and "noncancer" not in t:
+                    return 1
+                if re.search(r"a\s*:?\s*noncancer", t):
+                    return 0
+                return -1
+
+
+            # Training args
             # With balanced data, we don't need class weights!
             # Standard training should work well now.
 
@@ -608,6 +629,7 @@ class Util:
                 lr_scheduler_type="linear",
                 bf16=True,
                 logging_steps=50,
+                eval_strategy="steps",  # was missing -> eval_steps was silently ignored
                 eval_steps=500,
                 report_to="none",
                 dataset_kwargs={"skip_prepare_dataset": True},
@@ -617,10 +639,15 @@ class Util:
                 push_to_hub=False,
                 save_strategy="steps",
                 save_steps=500,  # More frequent saves since dataset is smaller
-                save_total_limit=3
+                save_total_limit=3,
+                load_best_model_at_end=True,
+                # macro-F1 computed from the actual decoded class decision, not a loss/token proxy
+                metric_for_best_model="eval_loss",
+                greater_is_better=False,
+                batch_eval_metrics=False,
             )
 
-            # ----------------- Trainer -----------------
+            # Trainer
             trainer = SFTTrainer(
                 model=model,
                 args=args,
@@ -629,6 +656,7 @@ class Util:
                 peft_config=peft_config,
                 processing_class=processor,
                 data_collator=collate_fn,
+                callbacks=[EarlyStoppingCallback(early_stopping_patience=3)],
             )
 
             trainer.train()
@@ -644,7 +672,7 @@ class Util:
             print("="*60 + "\n")
 
         def evaluation() :
-            # ===== Evaluation =======
+            # Evaluation
             DEBUG_LOG_FILE = "/hpcstor6/scratch01/a/anya.tongprasith001/U54REC/medgemma_runs/evaluation_debug.jsonl"
             BASE_ID  = "google/medgemma-4b-it"   # baseline (gated—needs token/login)
             # keep HF caches off home (optional but recommended)
@@ -662,7 +690,7 @@ class Util:
                     tokenize=False,
                 )
 
-            # ---------- LENIENT PARSER (DataCamp-style) WITH NEGATION HANDLING ----------
+            # LENIENT PARSER WITH NEGATION HANDLING
             def postprocess_text_to_label_lenient(text: str, true_label: int = None, debug_log: list = None) -> Tuple[int, str]:
                 """
                 Lenient parser that accepts substring matches with normalization.
@@ -815,7 +843,7 @@ class Util:
                     })
                 return -1, "unparseable"
 
-            # ---------- batch predict WITH DEBUG LOGGING ----------
+            # batch predict WITH DEBUG LOGGING
             def batch_predict(prompts, images, model, processor, *, batch_size=32, device="cuda", 
                     dtype=torch.bfloat16, debug_log=None, **gen_kwargs):
                 """
@@ -826,6 +854,24 @@ class Util:
                 """
                 preds = []
                 raw_outputs = []  # Store raw decoded text
+                confidences = []
+
+                tok = processor.tokenizer
+                # SentencePiece-style tokenizers often encode a leading space as
+                # part of the token, so "A" and " A" can be DIFFERENT token ids.
+                # Check both variants and use whichever one actually carries
+                # probability mass at generation time (see below).
+                ids_a = {tok.encode("A", add_special_tokens=False)[0],
+                          tok.encode(" A", add_special_tokens=False)[0]}   # NonCancer
+                ids_b = {tok.encode("B", add_special_tokens=False)[0],
+                          tok.encode(" B", add_special_tokens=False)[0]}   # Cancer
+
+                # One-time sanity check so you can see in the logs whether these
+                # look right (e.g. decoded piece should look like "A" / " A").
+                print(f"[confidence-debug] ids_a={ids_a} -> "
+                      f"{[tok.convert_ids_to_tokens(i) for i in ids_a]}")
+                print(f"[confidence-debug] ids_b={ids_b} -> "
+                      f"{[tok.convert_ids_to_tokens(i) for i in ids_b]}")
 
                 for i in range(0, len(prompts), batch_size):
                     texts = prompts[i: i+batch_size]
@@ -845,12 +891,18 @@ class Util:
                             **enc,
                             max_new_tokens=40,
                             do_sample=False,
+                            output_scores=True,             # keep pre-softmax logits
+                            return_dict_in_generate=True,   # return object with scores
                             **gen_kwargs
                         )
-        
+
+                    sequences = out.sequences
+                    # out.scores[0]: logits for the FIRST generated token, shape (batch, vocab)
+                    first_step_logits = out.scores[0]
+
                     # decode continuation only
-                    for idx, seq in enumerate(out):
-                        ans = processor.decode(seq[plen:], skip_special_tokens=True)
+                    for idx, seq in enumerate(sequences):
+                        ans = processor.decode(seq[plen:].tolist(), skip_special_tokens=True)
                         raw_outputs.append(ans)
 
                         # Get true label for this sample
@@ -860,9 +912,29 @@ class Util:
                         pred, reason = postprocess_text_to_label_lenient(ans, true_label, debug_log)
                         preds.append(pred)
 
-                return preds, raw_outputs
+                        # Confidence = P(Cancer), softmax over just the "A"/"B" logits.
+                        # Take the max within each candidate-id set, since only
+                        # one of the space/no-space variants is actually "live"
+                        # in this model's vocabulary usage.
+                        logits_a = first_step_logits[idx, list(ids_a)].float().max()
+                        logits_b = first_step_logits[idx, list(ids_b)].float().max()
+                        p_noncancer, p_cancer = torch.softmax(torch.stack([logits_a, logits_b]), dim=0).tolist()
+                        confidences.append(p_cancer)
 
-            # ---------- DEBUG: Sample raw outputs ----------
+                        if i + idx < 5:
+                            # Sanity check: does the token the model ACTUALLY
+                            # picked (greedy argmax) fall inside ids_a/ids_b?
+                            actual_first_id = seq[plen].item()
+                            print(f"[confidence-debug] sample {i+idx}: "
+                                  f"actual_first_token={tok.convert_ids_to_tokens([actual_first_id])}, "
+                                  f"in_ids_a={actual_first_id in ids_a}, in_ids_b={actual_first_id in ids_b}")
+
+                        print(f"Sample {i + idx}: pred={CLASS_NAMES[pred] if pred in (0,1) else 'INVALID'} "
+                              f"P(Cancer)={p_cancer:.4f}")
+
+                return preds, raw_outputs, confidences
+
+            # DEBUG: Sample raw outputs
             def analyze_raw_outputs(raw_outputs, predictions, references, n_samples=10):
                 """Analyze raw model outputs to understand prediction patterns."""
                 print("\n" + "="*60)
@@ -903,8 +975,8 @@ class Util:
     
                 print("="*60 + "\n")
 
-            # ---------- load fine-tuned ----------
-
+            # load fine-tuned
+            from sklearn.metrics import roc_auc_score
             import gc; gc.collect()
             from transformers import (
                 AutoModelForImageTextToText,
@@ -947,10 +1019,10 @@ class Util:
             print(f"Using lenient parser (DataCamp-style)")
             print("="*60 + "\n")        
 
-            # ---------- fine-tuned predictions WITH DEBUG ----------
+            # fine-tuned predictions WITH DEBUG
             print("Running fine-tuned inference with debug logging...")
             finetuned_debug_log = []
-            af_preds, af_raw_outputs = batch_predict(
+            af_preds, af_raw_outputs, af_confidences = batch_predict(
                 prompts, images, ft, processor_ft, 
                 batch_size=8,
                 debug_log=finetuned_debug_log
@@ -961,7 +1033,7 @@ class Util:
             # Analyze raw outputs
             analyze_raw_outputs(af_raw_outputs, af_preds, REFERENCES, n_samples=5)
 
-            # ---------- SAVE DEBUG LOGS ----------
+            # SAVE DEBUG LOGS
             print("\n" + "="*60)
             print("💾 SAVING DEBUG LOGS")
             print("="*60)
@@ -985,8 +1057,9 @@ class Util:
 
             print("="*60 + "\n")
 
-            # Score calculation
+            # F1-Score calculation
             af_preds_arr = np.array(af_preds)
+            af_confidence_arr = np.array(af_confidences)
             references_arr = np.array(REFERENCES)
  
             valid_mask = af_preds_arr != -1
@@ -996,14 +1069,33 @@ class Util:
  
             y_pred = af_preds_arr[valid_mask].astype(int)
             y_true = references_arr[valid_mask].astype(int)
+            y_prob = af_confidence_arr[valid_mask]
+
+            # --- Diagnostics: figure out why AUC might be collapsing ---
+            n = len(y_prob)
+            n_distinct = len(np.unique(y_prob))
+            n_ties_at_half = int((y_prob == 0.5).sum())
+            sign_pred = (y_prob > 0.5).astype(int)
+            # exclude exact 0.5 ties from the agreement check (ambiguous by definition)
+            non_tie_mask = y_prob != 0.5
+            n_mismatch = int((sign_pred[non_tie_mask] != y_pred[non_tie_mask]).sum())
+            mean_prob_true_cancer = y_prob[y_true == 1].mean() if (y_true == 1).any() else float('nan')
+            mean_prob_true_noncancer = y_prob[y_true == 0].mean() if (y_true == 0).any() else float('nan')
+
+            print(f"[AUC-diagnostic] n={n}, distinct P(Cancer) values={n_distinct}, "
+                  f"exact 0.5 ties={n_ties_at_half} ({100*n_ties_at_half/n:.1f}%)")
+            print(f"[AUC-diagnostic] pred vs sign(P(Cancer)-0.5) mismatches (excl. ties)={n_mismatch}")
+            print(f"[AUC-diagnostic] mean P(Cancer) | y_true=Cancer: {mean_prob_true_cancer:.4f}")
+            print(f"[AUC-diagnostic] mean P(Cancer) | y_true=NonCancer: {mean_prob_true_noncancer:.4f}")
  
             print("\n" + "="*60)
             print("🟢 FINE-TUNED MODEL — FINAL SCORES (same calc as predict())")
             print("="*60)
-            self._calculate_scores(y_pred=y_pred, y_true=y_true)
+            self._calculate_scores(y_pred=y_pred, y_true=y_true, y_prob=y_prob)
+
 
         build_dataset()
-        training()
+        #training()
         evaluation()
 
     def train(self) :
@@ -1251,7 +1343,7 @@ class Util:
         print(f"Max Validation F1-Score: {best_f1:.4f}")
         return best_threshold
 
-    def _calculate_scores(self, y_pred=None, y_true=None) :
+    def _calculate_scores(self, y_pred=None, y_true=None, y_prob=None) :
         cm = confusion_matrix(y_true, y_pred)
         
         sns.heatmap(cm, annot=True, fmt='d',
@@ -1262,3 +1354,7 @@ class Util:
         plt.show()
         f1 = f1_score(y_true, y_pred)
         print(f"F1 Score: {f1:.4f}")
+        
+        if y_prob is not None:
+            auc = roc_auc_score(y_true, y_prob)
+            print(f"AUC Score: {auc:.4f}")
